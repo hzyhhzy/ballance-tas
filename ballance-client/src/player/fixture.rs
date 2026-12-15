@@ -138,7 +138,7 @@ impl<R: ReplaySource> Player<R> {
         self.audio.clear();
         let hooks = match self.fixture.mode {
             Mode::Replay => {
-                BmlCompatibility::with_tas_startup(SrTimerVersion::BmlPlus034, self.level)?
+                BmlCompatibility::with_tas_startup(SrTimerVersion::from_env()?, self.level)?
             }
             Mode::Game => {
                 BmlCompatibility::with_level_startup(SrTimerVersion::BmlPlusA6300084, self.level)?

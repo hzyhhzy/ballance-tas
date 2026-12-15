@@ -145,6 +145,22 @@ pub(super) struct ScoreState {
     displayed_points: Option<i32>,
 }
 impl ScoreState {
+    fn take_clock_command(&mut self) -> Option<bool> {
+        let pending = self.clock_running.take();
+        match self.counter_event {
+            // Escape on the first controllable tick also triggers Counter
+            // active. TT_Timer processes the stop first and then consumes the
+            // pending start on the following tick. The host event is immediate.
+            Some(LevelEvent::CounterActive) if pending == Some(false) => {
+                self.clock_running = Some(true);
+                Some(false)
+            }
+            Some(LevelEvent::CounterActive) => Some(true),
+            Some(LevelEvent::CounterInactive) => Some(false),
+            _ => pending,
+        }
+    }
+
     pub fn activate(&mut self, active: bool, reset: bool) {
         if reset {
             *self = Self {
@@ -166,14 +182,8 @@ impl ScoreState {
             Signal::Extrapoint => self.points_flash = true,
             Signal::PauseLevel => self.clock_running = Some(false),
             Signal::UnpauseLevel => self.clock_running = Some(true),
-            Signal::CounterInactive => {
-                self.clock_running = Some(false);
-                self.counter_event = Some(LevelEvent::CounterInactive);
-            }
-            Signal::CounterActive => {
-                self.clock_running = Some(true);
-                self.counter_event = Some(LevelEvent::CounterActive);
-            }
+            Signal::CounterInactive => self.counter_event = Some(LevelEvent::CounterInactive),
+            Signal::CounterActive => self.counter_event = Some(LevelEvent::CounterActive),
             _ => return false,
         }
         true
@@ -342,6 +352,7 @@ impl ScoreState {
                 self.flash = None;
             }
         }
+        let clock_running = self.take_clock_command();
         if let Some(event) = self.counter_event.take() {
             game.host.level_event(event, &game.context())?;
         }
@@ -369,7 +380,7 @@ impl ScoreState {
                 *clock = Default::default();
             }
             let elapsed = clock.sample(input.delta_millis());
-            if let Some(running) = self.clock_running.take().or(started.then_some(false)) {
+            if let Some(running) = clock_running.or(started.then_some(false)) {
                 clock.running = running;
             }
             game.stats.energy_frames += 1;
@@ -420,5 +431,34 @@ impl ScoreState {
             }
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LevelEvent, ScoreState};
+    use crate::Signal;
+
+    #[test]
+    fn pausing_on_wakeup_defers_only_the_countdown_start() {
+        for messages in [
+            [Signal::PauseLevel, Signal::CounterActive],
+            [Signal::CounterActive, Signal::PauseLevel],
+        ] {
+            let mut score = ScoreState {
+                listening: true,
+                ..Default::default()
+            };
+            for message in messages {
+                assert!(score.receive(message));
+            }
+            assert_eq!(score.take_clock_command(), Some(false));
+            assert!(matches!(
+                score.counter_event.take(),
+                Some(LevelEvent::CounterActive)
+            ));
+            assert_eq!(score.take_clock_command(), Some(true));
+            assert_eq!(score.take_clock_command(), None);
+        }
     }
 }

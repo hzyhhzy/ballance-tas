@@ -18,7 +18,7 @@
 
 </div>
 
-> **本分支采用 v38 的原版回放修复。** 参见[构建、逐帧对照和已知限制](docs/reproducibility.md)。目标环境是启用 BallanceContactStabilizer 的 Windows 原版 Player。下文的 Env_A 和性能数据来自上游。
+> **本分支的无窗口回放默认匹配官方 BML+ 0.3.14。** 原版对照使用 Windows x86 Player 0.3.9 和[整合稳定措施的 TASSupport](https://github.com/hzyhhzy/BallanceMods/tree/codex/tas-stable-playback/TASSupport)。旧版 0.3.4 可通过环境变量选择。参见[构建、逐帧对照和已知限制](docs/reproducibility.md)。下文的 Env_A 和性能数据来自上游。
 
 > 覆盖原版 Level 1–13 全部关卡，从刚体物理到关卡逻辑全栈 Rust 重写。
 

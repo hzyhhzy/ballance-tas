@@ -494,6 +494,7 @@ impl PhysicsWorld {
             .poly_features
             .restore_from(&src.caches.poly_features);
         self.caches.poly_serial = src.caches.poly_serial;
+        self.caches.surface_serial = src.caches.surface_serial;
         Ok(())
     }
 
@@ -574,6 +575,7 @@ impl PhysicsWorld {
                 invalid_convex: self.caches.invalid_convex.clone(),
                 poly_features: self.caches.poly_features.clone(),
                 poly_serial: self.caches.poly_serial,
+                surface_serial: self.caches.surface_serial,
             },
             body_snap_cache: std::sync::Mutex::new(Vec::new()),
         })

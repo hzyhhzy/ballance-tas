@@ -59,7 +59,7 @@ pub type Matrix = [[f32; 4]; 4];
 mod affine;
 pub use affine::{
     inverse, multiply, orientation as orientation_matrix, rotation as rotation_matrix,
-    rotation_from_unit_axis, update_inverse_origin,
+    rotation_from_unit_axis, sse_rotation, update_inverse_origin,
 };
 mod copy;
 mod intersection;

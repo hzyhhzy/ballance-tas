@@ -230,8 +230,18 @@ enum ScriptExclusion {
     KeepScheduled,
 }
 
+/// Optional changes to the stock Ballance scripts, fixed for a replay.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ReplayFixes {
+    /// Clear the held SetPhysicsForce handles on removal of the player body.
+    pub release_held_forces: bool,
+    /// Use 249 ms quarter turns with exact axis handoff for 264 Hz TAS.
+    pub lossless_turns_264: bool,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Resources {
+    pub(crate) replay_fixes: ReplayFixes,
     pub(super) map: Option<Arc<crate::level::placement::MapLayout>>,
     definitions: Arc<BTreeMap<usize, Arc<NativeScene>>>,
     pub(crate) extra_reward_mode: ExtraRewardMode,
@@ -253,6 +263,7 @@ impl Resources {
             self.definitions = source.definitions.clone();
         }
         self.extra_reward_mode = source.extra_reward_mode;
+        self.replay_fixes = source.replay_fixes;
         self.executors.restore_from(&source.executors);
         if !Arc::ptr_eq(&self.catalog, &source.catalog) {
             self.catalog = source.catalog.clone();
@@ -506,6 +517,14 @@ impl Runtime {
     }
     pub fn set_wave_audio(&mut self, enabled: bool) -> Result<()> {
         self.world.scene_mut().set_wave_audio(enabled)
+    }
+    /// Choose compatibility before scene registration. The setting travels with snapshots.
+    pub fn set_replay_fixes(&mut self, fixes: ReplayFixes) -> Result<()> {
+        if self.frame != 0 || !self.resources.catalog.is_empty() {
+            return Err(Error("replay settings must precede scene registration".into()));
+        }
+        self.resources.replay_fixes = fixes;
+        Ok(())
     }
     pub fn set_extra_reward_mode(&mut self, mode: ExtraRewardMode) -> Result<()> {
         if mode != self.resources.extra_reward_mode

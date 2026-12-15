@@ -93,6 +93,22 @@ enum Transformation {
     Install(u8),
     Cooldown(u8),
 }
+struct BallControls {
+    mass: f32,
+    force: Value,
+}
+
+impl BallControls {
+    fn apply(self, d: &LevelGameplay, p: &mut ParameterView<'_>) -> Result<()> {
+        p.write(
+            d.ingame.movement.lift_strength,
+            Value::real(FLOAT, self.mass),
+        )?;
+        p.write(d.controls.force, self.force)?;
+        Ok(())
+    }
+}
+
 #[derive(Default, Clone)]
 pub(super) struct PlayState {
     pub active: bool,
@@ -165,6 +181,7 @@ impl PlayState {
             Signal::TutorialReady if matches!(self.phase, Phase::Tutorial) => {
                 self.tutorial_ready = true
             }
+            Signal::LevelFinish => self.camera.finished = true,
             Signal::BallNavActivate if !self.navigation => self.nav_message = Some(true),
             Signal::BallNavDeactivate if self.navigation => self.nav_message = Some(false),
             Signal::CamNavActivate if !self.camera_waiting_for_off => {
@@ -219,6 +236,7 @@ impl PlayState {
             s.set_parent(self.frame, Some(self.ball))?;
         }
         request(game, b"Music_Manager")?;
+        self.camera.lossless_turns_264 = game.resources.replay_fixes.lossless_turns_264;
         self.movement = Some(PlayerController::new(d.ingame.movement.clone()));
         Ok(())
     }
@@ -229,9 +247,10 @@ impl PlayState {
         game: &mut ActionHost<'_, impl Host>,
     ) -> Result<u32> {
         message(game, d.events.owner, b"Start Music", b"All_Sound")?;
-        for id in [d.controls.freeze, d.events.disable_pause] {
-            p.write(id, Value::truth(false))?;
-        }
+        p.write(d.controls.freeze, Value::truth(false))?;
+        // The initial lightning sequence blocks Escape just like a respawn.
+        // Phase::Wake enables pause when ball navigation becomes available.
+        p.write(d.events.disable_pause, Value::truth(true))?;
         flag(game, b"CurrentLevel", 4, Value::truth(true))?;
         flag(game, b"IngameParameter", 4, Value::truth(true))?;
         request(game, b"Gameplay_Refresh")?;
@@ -355,12 +374,7 @@ impl PlayState {
         request(game, b"Ball_LightningSphere")?;
         Ok(Phase::Lightning(0.))
     }
-    fn install(
-        &self,
-        d: &LevelGameplay,
-        p: &mut ParameterView<'_>,
-        game: &mut ActionHost<'_, impl Host>,
-    ) -> Result<()> {
+    fn install(&self, game: &mut ActionHost<'_, impl Host>) -> Result<BallControls> {
         let table = game.required_object(b"Physicalize_GameBall", 52)?;
         let name = game.scene.borrow().object(self.ball)?.name.clone();
         let row = game.scene.borrow().tables[&table]
@@ -368,8 +382,7 @@ impl PlayState {
             .ok_or_else(|| Error("missing player ball material".into()))? as i32;
         let value = |i| game.table_cell(table, row, i);
         let mass = value(3)?.float()?;
-        p.write(d.ingame.movement.lift_strength, Value::real(FLOAT, mass))?;
-        p.write(d.controls.force, value(7)?)?;
+        let force = value(7)?;
         let body = RigidBody {
             mass,
             friction: value(1)?.float()?,
@@ -391,7 +404,8 @@ impl PlayState {
             .mechanism_body(self.ball, Some(&body), &game.context())?;
         game.scene
             .borrow_mut()
-            .set_visibility(self.ball, true, false)
+            .set_visibility(self.ball, true, false)?;
+        Ok(BallControls { mass, force })
     }
     fn wake(&self, d: &LevelGameplay, game: &mut ActionHost<'_, impl Host>) -> Result<()> {
         let r = game.context();
@@ -514,15 +528,16 @@ impl PlayState {
             Phase::Respawn => {
                 // The follow controllers remember the last falling position
                 // up to the frame where the scene hierarchy is restored.
-                self.camera.reset_follow();
-                self.spawn(d, p, game)?
+                let phase = self.spawn(d, p, game)?;
+                self.camera.reset_follow(&game.scene.borrow())?;
+                phase
             }
             other => other,
         };
         if let Phase::Lightning(time) = &mut self.phase {
             *time += dt;
             if *time >= 3000. {
-                self.install(d, p, game)?;
+                self.install(game)?.apply(d, p)?;
                 self.phase = Phase::Wake;
             }
         } else if matches!(self.phase, Phase::Playing) {
@@ -548,7 +563,8 @@ impl PlayState {
         p: &mut ParameterView<'_>,
         dt: f32,
         game: &mut ActionHost<'_, impl Host>,
-    ) -> Result<()> {
+    ) -> Result<Option<BallControls>> {
+        let mut deferred = None;
         self.transformation = match self.transformation.clone() {
             Transformation::Ready => {
                 let scene = game.scene.borrow();
@@ -599,6 +615,9 @@ impl PlayState {
                     Value::object(OBJECT, Some(pad)),
                 )?;
                 request(game, b"AnimTrafo_MF Script")?;
+                if let Some(movement) = self.movement.as_mut() {
+                    movement.detach_ball(game.resources.replay_fixes.release_held_forces);
+                }
                 game.host.mechanism_body(self.ball, None, &game.context())?;
                 self.pull_position = None;
                 follow(
@@ -696,7 +715,15 @@ impl PlayState {
                 elapsed: elapsed + dt,
             },
             Transformation::Install(1) => {
-                self.install(d, p, game)?;
+                let controls = self.install(game)?;
+                // A listener already running after unpause samples the old
+                // force on this tick. Queued pushes read the new value in
+                // postprocess, as do newly activated controls.
+                if self.navigation {
+                    deferred = Some(controls);
+                } else {
+                    controls.apply(d, p)?;
+                }
                 self.wake(d, game)?;
                 message(game, d.events.owner, b"BallNav activate", b"All_Gameplay")?;
                 message(game, d.events.owner, b"BallNav activate", b"All_Sound")?;
@@ -711,7 +738,7 @@ impl PlayState {
                 Transformation::Cooldown(n - 1)
             }
         };
-        Ok(())
+        Ok(deferred)
     }
     pub fn advance(
         &mut self,
@@ -721,15 +748,18 @@ impl PlayState {
         game: &mut ActionHost<'_, impl Host>,
     ) -> Result<bool> {
         let tutorial_closing = matches!(self.phase, Phase::Tutorial) && self.tutorial_ready;
-        self.run_ball(d, input.delta_millis(), p, game)?;
+        let restoring = self.camera_running && matches!(self.phase, Phase::Respawn);
+        if !restoring {
+            self.run_ball(d, input.delta_millis(), p, game)?;
+        }
         if !self.camera_running {
             return Ok(true);
         }
         self.depth(&d.ingame, p, game)?;
-        self.transform(d, p, input.delta_millis(), game)?;
-        if let Some(enabled) = self.camera_message.take() {
-            self.camera.enabled = enabled;
-        }
+        let deferred = self.transform(d, p, input.delta_millis(), game)?;
+        // On a CamNav transition the old input listeners run for one last
+        // frame. The new listeners take effect on the following tick.
+        let camera_message = self.camera_message.take();
         let delayed = std::mem::take(&mut self.camera_delayed);
         let (modifier, changed, finished_turn) = if delayed {
             (false, false, false)
@@ -740,15 +770,36 @@ impl PlayState {
                 p,
                 d,
                 self.frame,
-                matches!(self.phase, Phase::Respawn),
+                !restoring && matches!(self.phase, Phase::Respawn),
                 tutorial_closing,
+                camera_message.is_some() && camera_message != Some(self.camera.enabled),
             )?
         };
+        if let Some(enabled) = camera_message {
+            self.camera.set_navigation(enabled);
+        }
+        if restoring {
+            // A running turn still consumes this tick. The scene restore
+            // replaces the pose it wrote, but leaves the timer running.
+            self.run_ball(d, input.delta_millis(), p, game)?;
+        }
+        // New navigation listeners and turn completion both write a
+        // heading before the loader's end-of-frame correction.
+        let defer_snap = self.nav_message == Some(true) || finished_turn;
         let (start, stop) = self.navigation_edges(modifier, changed, finished_turn);
+        if !defer_snap {
+            self.camera.snap_axes(&mut game.scene.borrow_mut())?;
+        }
         self.movement
             .as_mut()
             .expect("initialized ball controls")
             .sample(start, stop, input, p, game)?;
+        if let Some(controls) = deferred {
+            controls.apply(d, p)?;
+        }
+        if defer_snap {
+            self.camera.snap_axes(&mut game.scene.borrow_mut())?;
+        }
         Ok(true)
     }
 
@@ -758,15 +809,16 @@ impl PlayState {
         changed: bool,
         finished_turn: bool,
     ) -> (bool, bool) {
+        let was_navigating = self.navigation;
         let signal = self.nav_message.take();
         if let Some(value) = signal {
             self.navigation = value;
         }
-        // The completion pulse sees the modifier state from the previous
-        // frame. If it was released, stop driving for this frame and
-        // restart on the next one, even if a new turn begins meanwhile.
+        // A completion pulse goes to the listener active on entry, using
+        // the previous Shift state. A fresh activation after a transform
+        // therefore starts immediately, even on a turn handoff.
         let previous_modifier = modifier != changed;
-        let restart = finished_turn && !previous_modifier;
+        let restart = was_navigating && finished_turn && !previous_modifier;
         let resume = std::mem::replace(&mut self.start_navigation, restart) && self.navigation;
         let start = self.navigation
             && !restart
@@ -815,6 +867,16 @@ mod navigation_tests {
         };
         assert_eq!(play.navigation_edges(false, true, true), (true, false));
         assert_eq!(play.navigation_edges(true, true, false), (false, true));
+    }
+
+    #[test]
+    fn enabling_navigation_on_turn_completion_does_not_skip_a_tick() {
+        let mut play = PlayState {
+            nav_message: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(play.navigation_edges(false, false, true), (true, false));
+        assert_eq!(play.navigation_edges(false, false, false), (false, false));
     }
 
     #[test]
