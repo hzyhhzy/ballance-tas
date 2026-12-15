@@ -52,6 +52,7 @@ fn register_hook_block(scene: &mut SceneContext, resource: &str) -> Result<()> {
 impl EventHooks {
     pub(super) fn register_options_menu(runtime: &RuntimeContext<'_>) -> Result<()> {
         const ENTITY_2D: u32 = 27;
+        const MATERIAL: u32 = 30;
         const DATA_ARRAY: u32 = 52;
         const ENTITY_2D_TYPE: [u32; 2] = [0x181671e3, 0x1bdc1503];
         let mut scene = runtime.scene.borrow_mut();
@@ -68,7 +69,17 @@ impl EventHooks {
         // (CK2.dll 0x24034d5c–0x24034d81, 0x2401ccbd). CK2_3D registers
         // mask 3 for CK2dEntity at 0x1005f9cc, including its material.
         let dependencies = Dependencies::Custom(BTreeMap::from([(ENTITY_2D, 3)]));
-        let copy = scene.copy_objects(&[source], &dependencies, false)?;
+        // A headless level pack omits the overlay's material reference.
+        // BML still copies the button's up-state material. Keep that CK
+        // allocation as it also determines subsequent owner hash buckets.
+        let mut targets = vec![source];
+        if scene.headless_presentation()
+            && let Ok(material) = scene.find(resource, b"M_Button_Up", MATERIAL)
+            && material != 0
+        {
+            targets.push(material);
+        }
+        let copy = scene.copy_objects(&targets, &dependencies, false)?;
         let button = copy.mapping[&source];
         scene.set_name(button, b"M_Options_But_4".to_vec())?;
         let row = scene.insert_table_row(array, Some(3), runtime.parameters)? as i32;

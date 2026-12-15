@@ -15,7 +15,21 @@ pub struct Countdown {
 }
 
 pub fn deadline_reached(elapsed_ms: f32, deadline_ms: f32) -> bool {
-    (elapsed_ms - deadline_ms) >= 0.0
+    // A sample exactly on the half-second boundary is still on the old
+    // count. The first strictly later clock sample consumes the point.
+    elapsed_ms > deadline_ms
+}
+
+#[cfg(test)]
+mod tests {
+    use super::deadline_reached;
+
+    #[test]
+    fn exact_half_second_boundary_keeps_the_point() {
+        let boundary = 102_000.0_f32;
+        assert!(!deadline_reached(boundary, boundary));
+        assert!(deadline_reached(boundary.next_up(), boundary));
+    }
 }
 
 use crate::Result;

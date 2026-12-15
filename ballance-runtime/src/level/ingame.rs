@@ -457,6 +457,7 @@ impl PlayState {
                 self.lightning(d, game)?
             }
             Phase::Wake => {
+                p.write(d.events.disable_pause, Value::truth(false))?;
                 self.wake(d, game)?;
                 request(game, b"Ball_Shadow")?;
                 for (kind, dest) in [
@@ -509,11 +510,13 @@ impl PlayState {
                 Phase::Reset(id)
             }
             Phase::Remove(time) => Phase::Remove(time + dt),
-            Phase::Reset(id) if !game.is_scheduled(id) => {
+            Phase::Reset(id) if !game.is_scheduled(id) => Phase::Respawn,
+            Phase::Respawn => {
+                // The follow controllers remember the last falling position
+                // up to the frame where the scene hierarchy is restored.
                 self.camera.reset_follow();
-                Phase::Respawn
+                self.spawn(d, p, game)?
             }
-            Phase::Respawn => self.spawn(d, p, game)?,
             other => other,
         };
         if let Phase::Lightning(time) = &mut self.phase {
@@ -529,6 +532,9 @@ impl PlayState {
                     .poll(&mut self.loss_check, self.contact_restart, p, game)?;
             self.contact_restart = matches!(result, None | Some(Outcome::End));
             if matches!(result, Some(Outcome::Hit(_))) {
+                // Ball Off disables Escape while the previous ball falls
+                // and its replacement is being prepared.
+                p.write(d.events.disable_pause, Value::truth(true))?;
                 self.loss(d, game)?;
                 self.phase = Phase::BallOff(2);
             }
@@ -714,6 +720,7 @@ impl PlayState {
         p: &mut ParameterView<'_>,
         game: &mut ActionHost<'_, impl Host>,
     ) -> Result<bool> {
+        let tutorial_closing = matches!(self.phase, Phase::Tutorial) && self.tutorial_ready;
         self.run_ball(d, input.delta_millis(), p, game)?;
         if !self.camera_running {
             return Ok(true);
@@ -727,23 +734,98 @@ impl PlayState {
         let (modifier, changed, finished_turn) = if delayed {
             (false, false, false)
         } else {
-            self.camera
-                .update(&mut game.scene.borrow_mut(), input, p, d, self.frame)?
+            self.camera.update(
+                &mut game.scene.borrow_mut(),
+                input,
+                p,
+                d,
+                self.frame,
+                matches!(self.phase, Phase::Respawn),
+                tutorial_closing,
+            )?
         };
-        let signal = self.nav_message.take();
-        if let Some(value) = signal {
-            self.navigation = value;
-        }
-        let resume = std::mem::replace(&mut self.start_navigation, finished_turn && !modifier);
-        let start = self.navigation
-            && !modifier
-            && !finished_turn
-            && (signal == Some(true) || changed || resume);
-        let stop = signal == Some(false) || (changed && modifier) || (finished_turn && !modifier);
+        let (start, stop) = self.navigation_edges(modifier, changed, finished_turn);
         self.movement
             .as_mut()
             .expect("initialized ball controls")
             .sample(start, stop, input, p, game)?;
         Ok(true)
+    }
+
+    fn navigation_edges(
+        &mut self,
+        modifier: bool,
+        changed: bool,
+        finished_turn: bool,
+    ) -> (bool, bool) {
+        let signal = self.nav_message.take();
+        if let Some(value) = signal {
+            self.navigation = value;
+        }
+        // The completion pulse sees the modifier state from the previous
+        // frame. If it was released, stop driving for this frame and
+        // restart on the next one, even if a new turn begins meanwhile.
+        let previous_modifier = modifier != changed;
+        let restart = finished_turn && !previous_modifier;
+        let resume = std::mem::replace(&mut self.start_navigation, restart) && self.navigation;
+        let start = self.navigation
+            && !restart
+            && (resume || (!modifier && (signal == Some(true) || changed)));
+        let stop = signal == Some(false) || (changed && modifier && !resume) || restart;
+        (start, stop)
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::PlayState;
+
+    #[test]
+    fn a_new_turn_can_coincide_with_the_pending_restart() {
+        let mut play = PlayState {
+            navigation: true,
+            ..Default::default()
+        };
+        assert_eq!(play.navigation_edges(true, true, false), (false, true));
+        assert_eq!(play.navigation_edges(false, true, false), (true, false));
+        assert_eq!(play.navigation_edges(false, false, true), (false, true));
+        assert_eq!(play.navigation_edges(true, true, false), (true, false));
+        assert_eq!(play.navigation_edges(true, false, false), (false, false));
+        assert_eq!(play.navigation_edges(false, true, false), (true, false));
+        assert_eq!(play.navigation_edges(true, true, false), (false, true));
+    }
+
+    #[test]
+    fn pressing_shift_on_the_completion_frame_does_not_cancel_the_restart() {
+        let mut play = PlayState {
+            navigation: true,
+            ..Default::default()
+        };
+        assert_eq!(play.navigation_edges(true, true, true), (false, true));
+        assert_eq!(play.navigation_edges(true, false, false), (true, false));
+        assert_eq!(play.navigation_edges(true, false, true), (false, false));
+        assert_eq!(play.navigation_edges(true, false, false), (false, false));
+    }
+
+    #[test]
+    fn releasing_shift_on_completion_starts_navigation_immediately() {
+        let mut play = PlayState {
+            navigation: true,
+            ..Default::default()
+        };
+        assert_eq!(play.navigation_edges(false, true, true), (true, false));
+        assert_eq!(play.navigation_edges(true, true, false), (false, true));
+    }
+
+    #[test]
+    fn disabling_navigation_cancels_the_pending_restart() {
+        let mut play = PlayState {
+            navigation: true,
+            ..Default::default()
+        };
+        assert_eq!(play.navigation_edges(false, false, true), (false, true));
+        play.nav_message = Some(false);
+        assert_eq!(play.navigation_edges(true, true, false), (false, true));
+        assert_eq!(play.navigation_edges(false, true, false), (false, false));
     }
 }
