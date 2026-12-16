@@ -18,8 +18,6 @@
 
 </div>
 
-> **本分支的无窗口回放默认匹配官方 BML+ 0.3.14。** 原版对照使用 Windows x86 Player 0.3.9 和[整合稳定措施的 TASSupport](https://github.com/hzyhhzy/BallanceMods/tree/codex/tas-stable-playback/TASSupport)。旧版 0.3.4 可通过环境变量选择。参见[构建、逐帧对照和已知限制](docs/reproducibility.md)。下文的 Env_A 和性能数据来自上游。
-
 > 覆盖原版 Level 1–13 全部关卡，从刚体物理到关卡逻辑全栈 Rust 重写。
 
 | 原版对齐 | 物理阶段 | 原生运行时 | 检查点与搜索 | 原生渲染 |
@@ -86,6 +84,16 @@ cargo run --release --offline -p ballance-tas --features gui --bin ballance-tas-
 快捷键、逐帧编辑与截屏/剖析参数见 [TAS Studio 与 CLI](ballance-tas/README.md)，图形后端与桌面客户端架构见 [Ballance Client](ballance-client/README.md)。
 
 ### 3. 无 UI 回放、并行搜索与 SDK 接入
+
+无 UI 回放和搜索默认使用 BML+ 0.3.14 的计时与回调顺序。回放旧录像时可按录制环境设置以下变量。
+
+| 环境变量 | 默认值 | 用途 |
+|---|---|---|
+| `BALLANCE_BML_VERSION` | `0.3.14` | 设为 `0.3.4` 可使用旧版 BML+ 行为 |
+| `BALLANCE_RELEASE_HELD_FORCES` | 0.3.14 的 Rules 模式为 `1`，其余为 `0` | 移除球体时清理残留施力，对应 TASSupport 的 `ResetPlayerForces` |
+| `BALLANCE_LOSSLESS_TURN` | `0` | 仅当 264 Hz 录像按 `LosslessTurns264` 规则制作时设为 `1` |
+
+设置在创建回放时读取。更改设置后需从原始输入重建检查点。与原版游戏对照时，请使用相同的 BML+ 版本和换向设置，并按 CK 对象 ID 排列接触顺序。依赖其他接触顺序的旧录像可能出现轨迹差异。
 
 ```sh
 # 纯原生无 UI 回放（默认构建不含 virtools-runtime 与图形库）
