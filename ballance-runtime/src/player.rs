@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControlBindings {
-    pub ball: u32,
     pub camera: u32,
     pub strength: u32,
     pub keys: [u32; 5],
@@ -26,7 +25,6 @@ impl ControlBindings {
     pub(crate) fn valid(&self, resource: &ballance_host::assets::scene::SceneResource) -> bool {
         let in_scene = |id: u32| (id as usize) < resource.objects.len();
         [
-            self.ball,
             self.camera,
             self.strength,
             self.lift_enabled,
@@ -45,7 +43,10 @@ impl ControlBindings {
     }
 }
 
-use crate::{Error, FrameInput, Result, host::Movement};
+use crate::{
+    Error, FrameInput, Result,
+    host::{Movement, MovementTarget},
+};
 use crate::{host::Host, runtime::ActionHost};
 use ballance_host::{
     assets::parameter::{FLOAT, Value},
@@ -55,7 +56,6 @@ use ballance_host::{
 #[derive(Clone, Copy)]
 struct ResolvedDriveHandles {
     drives: [u32; 5],
-    ball: u32,
     camera: u32,
     strength: u32,
     lift_sample: u32,
@@ -71,6 +71,39 @@ pub(crate) struct PlayerController {
     enabled: bool,
     lift_enabled: bool,
     held: u8,
+    detached: DetachedForces,
+}
+
+// If the game is paused as a transformation starts, unpausing can
+// reactivate Ball Navigation while the old body is still present.
+// Removing that body leaves its SetPhysicsForce blocks occupied. The
+// first release queues the off input. A later release clears the block.
+#[derive(Default, Clone)]
+struct DetachedForces {
+    occupied: u8,
+    stopping: u8,
+}
+
+impl DetachedForces {
+    fn retain(&mut self, held: u8) {
+        self.occupied |= held;
+    }
+
+    fn accept(&mut self, index: usize, pressed: bool) -> bool {
+        let bit = 1 << index;
+        if self.occupied & bit == 0 {
+            return true;
+        }
+        if !pressed {
+            if self.stopping & bit == 0 {
+                self.stopping |= bit;
+            } else {
+                self.stopping &= !bit;
+                self.occupied &= !bit;
+            }
+        }
+        false
+    }
 }
 
 impl PlayerController {
@@ -83,6 +116,15 @@ impl PlayerController {
             enabled: false,
             lift_enabled: false,
             held: 0,
+            detached: DetachedForces::default(),
+        }
+    }
+
+    pub(crate) fn detach_ball(&mut self, release_held_forces: bool) {
+        // The optional playback guard clears SetPhysicsForce local handles
+        // immediately before the old body is removed. Stock BML+ keeps them.
+        if self.held != 0 && !release_held_forces {
+            self.detached.retain(self.held);
         }
     }
 
@@ -103,7 +145,6 @@ impl PlayerController {
                 scene.resolve(game.key, def.drives[3].handle)?,
                 scene.resolve(game.key, def.drives[4].handle)?,
             ],
-            ball: scene.resolve(game.key, def.ball)?,
             camera: scene.resolve(game.key, def.camera)?,
             strength: scene.resolve(game.key, def.strength)?,
             lift_sample: scene.resolve(game.key, def.lift_sample)?,
@@ -156,7 +197,10 @@ impl PlayerController {
                 while edges != 0 {
                     let i = edges.trailing_zeros() as usize;
                     edges &= edges - 1;
-                    game.drive(def, handles, i, sampled & (1 << i) != 0, params)?;
+                    let pressed = sampled & (1 << i) != 0;
+                    if self.detached.accept(i, pressed) {
+                        game.drive(def, handles, i, pressed, params)?;
+                    }
                 }
             }
             self.held = sampled;
@@ -170,7 +214,7 @@ impl PlayerController {
                 let def = &self.bindings;
                 // Re-enabling with keys already down reinstates their forces.
                 for i in [4, 0, 1, 2, 3] {
-                    if self.held & (1 << i) != 0 {
+                    if self.held & (1 << i) != 0 && self.detached.accept(i, true) {
                         game.drive(def, handles, i, true, params)?;
                     }
                 }
@@ -182,7 +226,9 @@ impl PlayerController {
             let handles = self.resolve_handles(game)?;
             let def = &self.bindings;
             for i in (0..def.drives.len()).rev() {
-                game.drive(def, handles, i, false, params)?;
+                if self.detached.accept(i, false) {
+                    game.drive(def, handles, i, false, params)?;
+                }
             }
         }
         Ok(self.enabled)
@@ -200,7 +246,7 @@ impl<H: Host> ActionHost<'_, H> {
     ) -> Result<()> {
         let drive = def.drives[index];
         let handle = handles.drives[index];
-        let ball = handles.ball;
+        let target = MovementTarget::Player;
         let wake = handles.wake;
         let command = if on {
             let strength = if index == 4 {
@@ -213,7 +259,7 @@ impl<H: Host> ActionHost<'_, H> {
             };
             Movement::Push {
                 handle,
-                ball,
+                target,
                 camera: handles.camera,
                 strength,
                 direction: drive.direction,
@@ -223,7 +269,10 @@ impl<H: Host> ActionHost<'_, H> {
         };
         self.host.movement(command, self.scene, self.parameters)?;
         self.host.movement(
-            Movement::Wake { handle: wake, ball },
+            Movement::Wake {
+                handle: wake,
+                target,
+            },
             self.scene,
             self.parameters,
         )
@@ -237,10 +286,8 @@ pub struct InputSettings {
     pub controller: u32,
     pub keyboard: u32,
     pub ball_types: u32,
-    pub ball: u32,
     pub options: u32,
     pub game_settings: u32,
-    pub current_level: u32,
     pub keys: [u32; 6],
     pub camera_turn: [u32; 2],
     pub force: u32,
@@ -250,20 +297,18 @@ pub struct InputSettings {
 }
 impl InputSettings {
     pub(crate) fn valid(&self, scene: &ballance_host::assets::scene::SceneResource) -> bool {
-        scene.tables.contains_key(&self.current_level)
-            && [
-                self.keyboard,
-                self.ball_types,
-                self.ball,
-                self.options,
-                self.game_settings,
-                self.force,
-                self.freeze,
-            ]
-            .into_iter()
-            .chain(self.keys)
-            .chain(self.camera_turn)
-            .all(|id| scene.parameters.entries.contains_key(&id))
+        [
+            self.keyboard,
+            self.ball_types,
+            self.options,
+            self.game_settings,
+            self.force,
+            self.freeze,
+        ]
+        .into_iter()
+        .chain(self.keys)
+        .chain(self.camera_turn)
+        .all(|id| scene.parameters.entries.contains_key(&id))
             && self
                 .gravity
                 .iter()
@@ -299,8 +344,9 @@ impl InputSettings {
                 p.write(*out, v)?;
             }
         }
-        let name = p
-            .read_with(self.ball, Value::object_id)?
+        let name = game
+            .level()
+            .active_ball
             .and_then(|id| scene.object(id).ok())
             .map_or(&[][..], |o| o.name.as_slice());
         let Some(row) =
@@ -323,11 +369,7 @@ impl InputSettings {
         for (destination, value) in self.camera_turn.into_iter().zip(directions) {
             p.write(destination, value)?;
         }
-        let level = scene.resolve(game.key, self.current_level)?;
-        let Some(quest) = scene.tables[&level].cell_value(0, 0, game.parameters)? else {
-            return Ok(());
-        };
-        let factor = if quest.as_int()? == 1 {
+        let factor = if game.level().level_id == 1 {
             let Some(tutorial) = settings.cell_value(0, 12, game.parameters)? else {
                 return Ok(());
             };
@@ -345,5 +387,36 @@ impl InputSettings {
         }
         game.send_to(crate::Signal::Refresh, owner);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DetachedForces;
+
+    #[test]
+    fn detached_forces_ignore_the_next_press_only_for_occupied_slots() {
+        let mut forces = DetachedForces::default();
+        forces.retain(0b1001);
+        assert!(!forces.accept(0, false));
+        assert!(!forces.accept(0, true));
+        assert!(forces.accept(1, true));
+        assert!(!forces.accept(0, false));
+        assert!(forces.accept(0, true));
+        assert!(!forces.accept(3, true));
+        assert!(!forces.accept(3, false));
+        assert!(!forces.accept(3, false));
+        assert!(forces.accept(3, true));
+    }
+
+    #[test]
+    fn cloning_preserves_the_pending_off_input() {
+        let mut forces = DetachedForces::default();
+        forces.retain(1);
+        assert!(!forces.accept(0, false));
+        let mut checkpoint = forces.clone();
+        assert!(!checkpoint.accept(0, false));
+        assert!(checkpoint.accept(0, true));
+        assert!(!forces.accept(0, true));
     }
 }

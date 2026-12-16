@@ -1,13 +1,13 @@
 //! Allocation-free gameplay event and SR timer tracker for high-throughput native TAS search.
 use super::{
     TimerState, bootstrap,
-    events::EventHooks,
+    events::ScriptEdits,
     sr_timer::{SrTimer, TimerEvent},
 };
 use crate::{
     Result,
     error::physics_error,
-    observation::{LevelPhase, Observation},
+    observation::LevelPhase,
     physics::DeltaTime,
     simulation::{FrameContext, SimulationHooks},
 };
@@ -96,6 +96,7 @@ impl FrameEventFlags {
 #[derive(Clone, Copy, Debug)]
 pub struct SearchTracker {
     timer: SrTimer,
+    edits: ScriptEdits,
     phase: Option<LevelPhase>,
     checkpoints: u32,
     checkpoint_pending: bool,
@@ -115,6 +116,7 @@ impl SearchTracker {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn from_bootstrap(
         timer: SrTimer,
+        edits: ScriptEdits,
         phase: Option<LevelPhase>,
         checkpoints: u32,
         checkpoint_pending: bool,
@@ -124,6 +126,7 @@ impl SearchTracker {
     ) -> Self {
         Self {
             timer,
+            edits,
             phase,
             checkpoints,
             checkpoint_pending,
@@ -147,6 +150,14 @@ impl SearchTracker {
         self.phase
     }
 
+    pub fn version(&self) -> super::BmlVersion {
+        self.timer.version()
+    }
+
+    pub fn hs_api_score(&self, points: i32, lives: i32) -> i32 {
+        self.version().hs_api_score(self.phase, points, lives)
+    }
+
     pub fn timer_state(&self) -> TimerState {
         TimerState {
             sr_api_ms: self.timer.api_millis(),
@@ -158,6 +169,10 @@ impl SearchTracker {
 }
 
 impl SimulationHooks for SearchTracker {
+    fn has_commands(&self) -> bool {
+        false
+    }
+
     fn trace_unbound_flow(&self) -> bool {
         false
     }
@@ -173,14 +188,8 @@ impl SimulationHooks for SearchTracker {
             bootstrap::register_tas_nop_endpoint(r)?;
             self.tas_link_endpoint_registered = true;
         }
-        match r.resource.split('#').next() {
-            Some("Gameplay") => EventHooks::register_gameplay_event_blocks(r)?,
-            Some("Menu") if self.tas_startup => EventHooks::register_options_menu(r)?,
-            Some("Levelinit") if self.tas_startup => EventHooks::register_level_loading_branch(r)?,
-            Some("P_Extra_Life") => EventHooks::fix_extra_life_emitter_inputs(r)?,
-            _ => (),
-        }
-        Ok(())
+        let modern = self.timer.version() == super::BmlVersion::BmlPlusA6300084;
+        self.edits.after_load(r, modern, self.tas_startup)
     }
 
     fn level_event(&mut self, event: LevelEvent, _r: &RuntimeContext<'_>) -> Result<()> {
@@ -215,9 +224,9 @@ impl SimulationHooks for SearchTracker {
         Ok(())
     }
 
-    fn before_scripts(&mut self, _frame: FrameContext<'_>) -> Result<()> {
+    fn before_scripts(&mut self, frame: FrameContext<'_>) -> Result<()> {
         self.frame_events = FrameEventFlags::EMPTY;
-        Ok(())
+        self.edits.flush(&frame)
     }
 
     fn after_physics(&mut self, frame: FrameContext<'_>) -> Result<()> {
@@ -229,10 +238,12 @@ impl SimulationHooks for SearchTracker {
         Ok(())
     }
 
-    fn observe(&mut self, observation: &mut Observation) -> Result<()> {
-        if let Some(level) = observation.world.as_mut().and_then(|w| w.level.as_mut()) {
-            level.phase = self.phase;
-        }
+    fn finish_frame(
+        &mut self,
+        _frame: u64,
+        output: &mut crate::observation::FrameOutput,
+    ) -> Result<()> {
+        output.phase = self.phase;
         Ok(())
     }
 }

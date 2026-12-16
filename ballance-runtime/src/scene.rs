@@ -20,23 +20,32 @@ use ballance_host::{
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
 
-pub(crate) fn sse_rotation(axis: [f32; 3], angle: f32) -> ballance_host::scene::Matrix {
-    // The VxMath SSE path normalizes using one unrefined RSQRTSS.
-    let [x, y, z] = axis;
-    let square = (z * z + x * x) + y * y;
-    #[cfg(target_arch = "x86_64")]
-    let inv = {
-        use std::arch::x86_64::{_mm_cvtss_f32, _mm_rsqrt_ss, _mm_set_ss};
-        // SAFETY: x86-64 guarantees SSE support.
-        unsafe { _mm_cvtss_f32(_mm_rsqrt_ss(_mm_set_ss(square))) }
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    let inv = 1.0 / square.sqrt();
-    ballance_host::scene::rotation_from_unit_axis(axis.map(|v| v * inv), angle)
+pub(crate) use ballance_host::scene::sse_rotation;
+
+/// Bound once per scene definition. Copies and restored simulations share
+/// the same immutable assignment for activation and frame execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DispatchTarget {
+    Setup,
+    Sound,
+    Music,
+    Menu,
+    Base(crate::game::GameController),
+    Level(crate::level::LevelSystem),
+    BallLightning,
+    BallShadow,
+    BallImpacts,
+    BallFragments,
+    MenuBackground,
+    Opening,
+    Emitter,
+    PendingReference,
+    Mechanism,
 }
 
 #[derive(Clone, Debug)]
 pub struct NativeScene {
+    dispatch: Arc<[Option<DispatchTarget>]>,
     pub(crate) scene: Arc<SceneResource>,
     pub(crate) map: Option<Arc<crate::level::placement::MapLayout>>,
     pub(crate) mechanism: Option<Mechanism>,
@@ -64,6 +73,7 @@ impl NativeScene {
     /// Construct an empty native scene with no authored objects or controllers.
     pub fn empty() -> Self {
         Self {
+            dispatch: Arc::default(),
             scene: Arc::new(SceneResource::default()),
             map: None,
             mechanism: None,
@@ -113,57 +123,13 @@ impl NativeScene {
         Ok(())
     }
 
-    pub(crate) fn is_entry(&self, slot: u32) -> bool {
-        if self.sound.as_ref().is_some_and(|d| d.controller == slot)
-            || self.setup.as_ref().is_some_and(|d| d.controller == slot)
-        {
-            return true;
-        }
-        if self.music.as_ref().is_some_and(|d| d.controller == slot)
-            || self
-                .menu
-                .as_ref()
-                .is_some_and(|d| d.controllers().contains(&slot))
-            || self
-                .base
-                .as_ref()
-                .is_some_and(|d| d.controllers().contains(&slot))
-            || self
-                .opening
-                .as_ref()
-                .is_some_and(|intro| intro.actors().contains(&slot))
-            || self
-                .menu_background
-                .as_ref()
-                .is_some_and(|menu| menu.actors().contains(&slot))
-            || self
-                .ball
-                .as_ref()
-                .is_some_and(|d| d.actors().any(|id| id == slot))
-            || self
-                .level_gameplay
-                .as_ref()
-                .is_some_and(|l| l.controllers().contains(&slot))
-            || self.emitters.contains_key(&slot)
-            || self.references.contains_key(&slot)
-        {
-            return true;
-        }
-        match &self.mechanism {
-            Some(Mechanism::ExtraLife(life)) => life.actors().contains(&slot),
-            Some(Mechanism::PointCrystal(c)) => c.controller == slot,
-            Some(Mechanism::Transformation(t)) => t.controller == slot,
-            Some(Mechanism::Finish(f)) => f.controller == slot,
-            Some(Mechanism::Fan(f)) => f.actors().contains(&slot),
-            Some(Mechanism::MovingFixture(f)) => f.controller == slot,
-            Some(Mechanism::Platform(p)) => p.controller == slot,
-            None => false,
-        }
+    pub(crate) fn dispatch(&self, slot: u32) -> Option<DispatchTarget> {
+        self.dispatch.get(slot as usize).copied().flatten()
     }
 }
 
 /// Object IDs and references are local to this scene until Core instantiates it.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Scene {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -225,7 +191,18 @@ impl Scene {
         {
             return Err(Error("invalid map sector or respawn references".into()));
         }
-        let mut scene = self.gameplay.bind(resource)?;
+        let mut gameplay = self.gameplay;
+        if let Some(map) = self.layout.as_ref() {
+            gameplay.vacant_slots.extend(
+                map.recycle
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .filter(|&id| (id as usize) < resource.objects.len()),
+            );
+            gameplay.vacant_slots.sort_unstable();
+        }
+        let mut scene = gameplay.bind(resource)?;
         scene.map = self.layout.map(Arc::new);
         Ok(scene)
     }
@@ -277,6 +254,17 @@ pub struct Gameplay {
 }
 
 impl Gameplay {
+    /// Particle sources can be standalone or attached to the fan controller.
+    pub fn particle_sources_mut(
+        &mut self,
+    ) -> impl Iterator<Item = &mut crate::particles::ParticleSource> {
+        let streams = match &mut self.mechanism {
+            Some(Mechanism::Fan(fan)) => Arc::make_mut(fan).streams.as_mut_slice(),
+            _ => &mut [],
+        };
+        self.emitters.values_mut().chain(streams)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.setup.is_none()
             && self.level_gameplay.is_none()
@@ -385,7 +373,21 @@ impl Gameplay {
         game.ball_fade = self.level_gameplay.is_some();
         game.startup_message = self.base.as_ref().map(|d| d.startup.message);
         game.menu_text = self.menu.as_ref().map(|m| m.setup.labels.clone());
-        let mut controllers = match &self.mechanism {
+        use crate::level::LevelSystem;
+        use DispatchTarget as Target;
+        let mut dispatch = vec![None; resource.objects.len()];
+        let mut bind = |slot: u32, kind: DispatchTarget| -> Result<()> {
+            let item = dispatch
+                .get_mut(slot as usize)
+                .ok_or_else(|| Error(format!("invalid native controller slot {slot}")))?;
+            if let Some(previous) = item.replace(kind) {
+                return Err(Error(format!(
+                    "controller {slot} bound to both {previous:?} and {kind:?}"
+                )));
+            }
+            Ok(())
+        };
+        match &self.mechanism {
             Some(Mechanism::ExtraLife(life)) => {
                 if !life.valid(&resource) {
                     return Err(Error("invalid extra life resources".into()));
@@ -398,74 +400,123 @@ impl Gameplay {
                         .ok_or_else(|| Error("missing life pickup burst emitter".into()))?;
                     game.extra_life_emitters.push((actor, emitter.handle));
                 }
-                life.actors().to_vec()
+                bind(life.controller, Target::Mechanism)?;
+                bind(life.animation, Target::Mechanism)?;
             }
             Some(Mechanism::Platform(def)) => {
                 if !def.valid(&resource, &self.emitters) {
                     return Err(Error("invalid platform definition".into()));
                 }
-                vec![def.controller]
+                bind(def.controller, Target::Mechanism)?;
             }
             Some(Mechanism::MovingFixture(def)) => {
                 def.validate(&resource)?;
-                vec![def.controller]
+                bind(def.controller, Target::Mechanism)?;
             }
             Some(Mechanism::Finish(def)) => {
                 if !def.valid(&resource) {
                     return Err(Error("invalid finish balloon".into()));
                 }
-                vec![def.controller]
+                bind(def.controller, Target::Mechanism)?;
             }
             Some(Mechanism::Transformation(def)) => {
                 if !def.valid(&resource) {
                     return Err(Error("invalid transformation resources".into()));
                 }
-                vec![def.controller]
+                bind(def.controller, Target::Mechanism)?;
             }
             Some(Mechanism::PointCrystal(def)) => {
                 if !def.valid(&resource) {
                     return Err(Error("invalid point crystal resources".into()));
                 }
-                vec![def.controller]
+                bind(def.controller, Target::Mechanism)?;
             }
             Some(Mechanism::Fan(def)) => {
                 if !def.valid(&resource) {
                     return Err(Error("invalid fan resources".into()));
                 }
-                def.actors().to_vec()
+                for slot in def.actors() {
+                    bind(slot, Target::Mechanism)?;
+                }
             }
-            None => Vec::new(),
-        };
-        controllers.extend(self.setup.iter().map(|d| d.controller));
-        controllers.extend(self.music.iter().map(|d| d.controller));
-        controllers.extend(self.sound.iter().map(|d| d.controller));
-        controllers.extend(self.menu.iter().flat_map(|d| d.controllers()));
-        controllers.extend(self.level_gameplay.iter().flat_map(|d| d.controllers()));
-        controllers.extend(self.base.iter().flat_map(|d| d.controllers()));
-        if let Some(pieces) = &self.ball {
-            controllers.extend(pieces.actors());
+            None => {}
+        }
+        if let Some(setup) = &self.setup {
+            bind(setup.controller, Target::Setup)?;
+        }
+        if let Some(music) = &self.music {
+            bind(music.controller, Target::Music)?;
+        }
+        if let Some(sound) = &self.sound {
+            bind(sound.controller, Target::Sound)?;
+        }
+        if let Some(menu) = &self.menu {
+            for id in menu.controllers() {
+                bind(id, Target::Menu)?;
+            }
+        }
+        if let Some(level) = &self.level_gameplay {
+            bind(level.events.controller, Target::Level(LevelSystem::Events))?;
+            bind(
+                level.sectors.controller,
+                Target::Level(LevelSystem::Sectors),
+            )?;
+            bind(level.weather.sky, Target::Level(LevelSystem::Sky))?;
+            bind(level.weather.storm, Target::Level(LevelSystem::Storm))?;
+            bind(
+                level.controls.controller,
+                Target::Level(LevelSystem::Controls),
+            )?;
+            bind(
+                level.scoreboard.controller,
+                Target::Level(LevelSystem::Score),
+            )?;
+            bind(
+                level.tutorial.controller,
+                Target::Level(LevelSystem::Tutorial),
+            )?;
+            bind(level.ingame.controller, Target::Level(LevelSystem::Player))?;
+        }
+        if let Some(base) = &self.base {
+            for (id, controller) in base.bindings() {
+                bind(id, Target::Base(controller))?;
+            }
+        }
+        if let Some(ball) = &self.ball {
+            for id in ball.fragments.actors() {
+                bind(id, Target::BallFragments)?;
+            }
+            bind(ball.lightning.controller, Target::BallLightning)?;
+            bind(ball.shadow.controller, Target::BallShadow)?;
+            bind(ball.impacts.controller, Target::BallImpacts)?;
         }
         if let Some(bg) = &self.menu_background {
             if self.mechanism.is_some() || self.opening.is_some() || !bg.valid(&resource) {
                 return Err(Error("invalid menu background".into()));
             }
-            controllers.extend(bg.actors());
+            for slot in bg.actors() {
+                bind(slot, Target::MenuBackground)?;
+            }
         }
         if let Some(intro) = &self.opening {
             if self.mechanism.is_some() || !intro.valid(&resource) {
                 return Err(Error("invalid opening scene".into()));
             }
-            controllers.extend(intro.actors());
+            for slot in intro.actors() {
+                bind(slot, Target::Opening)?;
+            }
+        }
+        for &slot in self.references.keys() {
+            bind(slot, Target::PendingReference)?;
+        }
+        for &slot in self.emitters.keys() {
+            bind(slot, Target::Emitter)?;
         }
         if resource
             .owners
             .values()
             .flat_map(|owner| &owner.scripts)
-            .any(|id| {
-                !controllers.contains(id)
-                    && !self.references.contains_key(id)
-                    && !self.emitters.contains_key(id)
-            })
+            .any(|&id| !matches!(dispatch.get(id as usize), Some(Some(_))))
         {
             return Err(Error("unbound scene controller".into()));
         }
@@ -480,9 +531,10 @@ impl Gameplay {
             // CK copies all three with the bridge. Keep the slots from the
             // original resource, without synthesizing objects or changing IDs.
             let operand = |class, name: &[u8]| {
-                let mut slots = resource.objects.iter().enumerate().filter_map(|(i, o)| {
-                    (o.class == class && o.name == name).then_some(i as u32)
-                });
+                let mut slots =
+                    resource.objects.iter().enumerate().filter_map(|(i, o)| {
+                        (o.class == class && o.name == name).then_some(i as u32)
+                    });
                 let first = slots.next()?;
                 slots.next().is_none().then_some(first)
             };
@@ -495,17 +547,18 @@ impl Gameplay {
                 Some(ballance_host::assets::parameter::Parameter::Input { source: Some(s), .. })
                     if *s == bridge.ball_kind
             ) {
-                let missing = [a, b, out].map(|id| {
-                    (!members.values().any(|v| v.contains(&id))).then_some(id)
-                });
+                let missing = [a, b, out]
+                    .map(|id| (!members.values().any(|v| v.contains(&id))).then_some(id));
                 members
                     .entry(def.controller)
                     .or_default()
                     .extend(missing.into_iter().flatten());
             }
         }
-        for id in controllers {
-            members.entry(id).or_default();
+        for (slot, target) in dispatch.iter().enumerate() {
+            if target.is_some() {
+                members.entry(slot as u32).or_default();
+            }
         }
         resource.bindings = Arc::new(ballance_host::binding::SceneBindings {
             reserved: (0..resource.objects.len() as u32)
@@ -524,6 +577,7 @@ impl Gameplay {
         });
         resource.validate()?;
         Ok(NativeScene {
+            dispatch: dispatch.into(),
             scene: Arc::new(resource),
             map: None,
             emitters: self.emitters,
