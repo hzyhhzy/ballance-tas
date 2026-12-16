@@ -95,6 +95,8 @@ cargo run --release --offline -p ballance-tas --features gui --bin ballance-tas-
 
 设置在创建回放时读取。更改设置后需从原始输入重建检查点。与原版游戏对照时，请使用相同的 BML+ 版本和换向设置，并按 CK 对象 ID 排列接触顺序。依赖其他接触顺序的旧录像可能出现轨迹差异。
 
+在 x86-64 上核对原版轨迹时，建议用 `cargo build -p ballance-search --features x87-native --bin search_replay` 构建回放工具。部分长路线对浮点舍入敏感，默认的软件实现可能产生不同的轨迹。
+
 ```sh
 # 纯原生无 UI 回放（默认构建不含 virtools-runtime 与图形库）
 cargo run --release --offline -p ballance-tas -- \
